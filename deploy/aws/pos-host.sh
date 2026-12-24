@@ -238,6 +238,9 @@ case "${1:-}" in
         # Table changes that come with the new image need the admin to sign
         # in once; the sign-in page says so when that is the case.
         start_caddy
+        # Each POS image is most of a gigabyte and the system disk is small.
+        # An older one can always be pulled again from the registry.
+        docker image prune -af >/dev/null 2>&1 || true
         echo "pos-host: now running $POS_IMAGE"
         ;;
     status)
