@@ -1,0 +1,4 @@
+ID,Barcode,"Item Name",Category,"Company Name","Wholesale Price","Retail Price",Quantity,"Tax Percent(s)",Avatar,
+1,PIMP-0001,"Paracetamol 500mg",Medicine,"Example Pharma","R 12,50","R 20,00",140,"15,00%",,
+2,,"Consultation fee",Services,,"R 0,00","R 1 250,00",0,-,,
+3,PIMP-0003,"Bandage 5cm",Dressings,"Nobody Ltd","R 4,00","R 9,90","12,5",,,

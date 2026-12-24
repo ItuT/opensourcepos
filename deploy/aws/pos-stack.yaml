@@ -1,0 +1,261 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  The POS on one small server: an EC2 instance running MariaDB, the POS and
+  Caddy (HTTPS) as containers, a separate data disk that outlives the server,
+  a fixed address with a DNS name, and a daily backup of the data disk.
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: POS image to run, as printed by deploy/aws/build-image.sh --push.
+  DomainName:
+    Type: String
+    Description: Public host name of the POS, e.g. pos.example.org.
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Route 53 zone that DomainName belongs to.
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: A public subnet for the server.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The VPC that subnet is in.
+  ImageId:
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      Amazon Linux 2023 (arm64) AMI. Passed as a fixed id, not "latest", so
+      that a later stack update never replaces the server by surprise.
+  InstanceType:
+    Type: String
+    Default: t4g.micro
+    AllowedValues: [t4g.micro, t4g.small, t4g.medium]
+    Description: 1 GB is enough for a clinic; go up a size if it ever feels slow.
+  Timezone:
+    Type: String
+    Default: Africa/Maseru
+  DataVolumeSizeGiB:
+    Type: Number
+    Default: 10
+    MinValue: 8
+  BackupRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+
+Resources:
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Web traffic to the POS. No SSH; administration goes through Systems Manager.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP (redirects to HTTPS and certificate issue)}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS}
+        - {IpProtocol: udp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTP/3}
+      Tags:
+        - {Key: Name, Value: !Ref 'AWS::StackName'}
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Lets you open a shell or run a command on the server without SSH.
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: pos-server
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: PullThePosImage
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchCheckLayerAvailability
+                Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/*'
+              - Sid: HandOverTheFirstAdminPassword
+                Effect: Allow
+                Action: ssm:PutParameter
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/admin-password'
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref SecurityGroup]
+      IamInstanceProfile: !Ref InstanceProfile
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      CreditSpecification:
+        # Never bill for extra CPU: at worst the server slows down briefly.
+        CPUCredits: standard
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+      Tags:
+        - {Key: Name, Value: !Ref 'AWS::StackName'}
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          exec > >(tee -a /var/log/pos-setup.log) 2>&1
+
+          dnf install -y docker
+          # Containers must not start before the data disk is there.
+          mkdir -p /etc/systemd/system/docker.service.d
+          printf '[Unit]\nRequiresMountsFor=/data\n' > /etc/systemd/system/docker.service.d/data-disk.conf
+
+          # A little swap so a 1 GB server rides out a busy moment.
+          if [ ! -f /swapfile ]; then
+            dd if=/dev/zero of=/swapfile bs=1M count=1024
+            chmod 600 /swapfile
+            mkswap /swapfile
+            echo '/swapfile none swap sw 0 0' >> /etc/fstab
+          fi
+          swapon -a
+
+          # The data disk is attached a moment after the server starts. It is
+          # the only disk besides the system one. Format it only if it has
+          # never been formatted: on a replacement server it already holds
+          # the database.
+          root_disk=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")
+          data_disk=""
+          for _ in $(seq 1 120); do
+            data_disk=$(lsblk -dno NAME,TYPE | awk -v root="$root_disk" '$2 == "disk" && $1 != root {print $1; exit}')
+            [ -n "$data_disk" ] && break
+            sleep 5
+          done
+          [ -n "$data_disk" ]
+          if ! blkid "/dev/$data_disk" >/dev/null 2>&1; then
+            mkfs.ext4 -L posdata "/dev/$data_disk"
+          fi
+          mkdir -p /data
+          grep -q 'LABEL=posdata' /etc/fstab || echo 'LABEL=posdata /data ext4 defaults,nofail,x-systemd.device-timeout=60 0 2' >> /etc/fstab
+          mount /data
+
+          systemctl daemon-reload
+          systemctl enable --now docker
+
+          cat > /etc/pos-host.conf <<EOF
+          POS_IMAGE=${ImageUri}
+          POS_DOMAIN=${DomainName}
+          POS_TIMEZONE=${Timezone}
+          POS_DATA=/data
+          POS_REGION=${AWS::Region}
+          POS_ADMIN_PARAM=/${AWS::StackName}/admin-password
+          EOF
+
+          registry=$(echo '${ImageUri}' | cut -d/ -f1)
+          aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin "$registry"
+          docker pull -q '${ImageUri}'
+
+          # The run script travels inside the image, so it always matches it.
+          mkdir -p /opt/pos
+          docker run --rm --entrypoint cat '${ImageUri}' /app/deploy/aws/pos-host.sh > /opt/pos/pos-host.sh
+          chmod 755 /opt/pos/pos-host.sh
+          /opt/pos/pos-host.sh init
+
+  DataVolume:
+    Type: AWS::EC2::Volume
+    # Holds the database, uploads, certificates and keys. Deleting the stack
+    # leaves a final snapshot behind instead of destroying the data.
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      AvailabilityZone: !GetAtt Instance.AvailabilityZone
+      Size: !Ref DataVolumeSizeGiB
+      VolumeType: gp3
+      Encrypted: true
+      Tags:
+        - {Key: Name, Value: !Sub '${AWS::StackName}-data'}
+        - {Key: pos-backup, Value: !Ref 'AWS::StackName'}
+
+  DataVolumeAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    Properties:
+      InstanceId: !Ref Instance
+      VolumeId: !Ref DataVolume
+      Device: /dev/sdf
+
+  Address:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - {Key: Name, Value: !Ref 'AWS::StackName'}
+
+  AddressAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt Address.AllocationId
+      InstanceId: !Ref Instance
+
+  DnsRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      TTL: '300'
+      ResourceRecords: [!Ref Address]
+
+  BackupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: dlm.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole'
+
+  DailyBackup:
+    Type: AWS::DLM::LifecyclePolicy
+    Properties:
+      Description: !Sub 'Daily snapshot of the ${AWS::StackName} data disk'
+      State: ENABLED
+      ExecutionRoleArn: !GetAtt BackupRole.Arn
+      PolicyDetails:
+        ResourceTypes: [VOLUME]
+        TargetTags:
+          - {Key: pos-backup, Value: !Ref 'AWS::StackName'}
+        Schedules:
+          - Name: daily
+            CopyTags: true
+            CreateRule:
+              Interval: 24
+              IntervalUnit: HOURS
+              # 23:00 UTC, 01:00 in Lesotho: after the clinic has closed.
+              Times: ['23:00']
+            RetainRule:
+              Count: !Ref BackupRetentionDays
+
+Outputs:
+  Url:
+    Value: !Sub 'https://${DomainName}'
+  InstanceId:
+    Value: !Ref Instance
+  AdminPasswordParameter:
+    Description: Where the first admin password is stored (SecureString).
+    Value: !Sub '/${AWS::StackName}/admin-password'
+  PublicIp:
+    Value: !Ref Address
