@@ -241,7 +241,7 @@ case "${1:-}" in
         echo "pos-host: now running $POS_IMAGE"
         ;;
     status)
-        docker ps --filter name=pos- --format '{{.Names}}\t{{.Image}}\t{{.Status}}'
+        docker ps --filter 'name=^pos-' --format '{{.Names}}\t{{.Image}}\t{{.Status}}'
         ;;
     *)
         echo "usage: pos-host.sh init | update [image] | status" >&2
