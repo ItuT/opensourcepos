@@ -27,7 +27,10 @@ git archive HEAD | tar -x -C "$SOURCE"
 sed -i.bak "s/commit_sha1 = 'dev'/commit_sha1 = '$SHA'/" "$SOURCE/app/Config/OSPOS.php" && rm -f "$SOURCE/app/Config/OSPOS.php.bak"
 
 # Step 1: install PHP packages and build the front-end assets (the same
-# steps as the project's own release build), and copy the result out.
+# steps as the project's own release build), and copy the result out. The
+# project's .dockerignore is written for step 2 and hides files this step
+# needs (package-lock.json among them), so it is set aside until then.
+mv "$SOURCE/.dockerignore" "$BUILT/.dockerignore"
 docker build --quiet -f deploy/aws/builder.Dockerfile --target export --output "type=local,dest=$BUILT" "$SOURCE" >/dev/null
 
 # The asset build fails quietly when a tool is missing; make sure it ran.
