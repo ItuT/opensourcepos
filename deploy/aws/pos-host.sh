@@ -85,8 +85,11 @@ $POS_DOMAIN {
 }
 CONF_EOF
 
-    # www-data inside the POS image.
-    chown -R 33:33 "$POS_DATA/uploads" "$POS_DATA/logs"
+    # www-data inside the POS image. Only root can hand files to another
+    # user; a local trial on a desktop is not root and does not need it.
+    if [ "$(id -u)" -eq 0 ]; then
+        chown -R 33:33 "$POS_DATA/uploads" "$POS_DATA/logs"
+    fi
 }
 
 registry_login() {

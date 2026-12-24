@@ -19,19 +19,25 @@ fi
 SHA=$(git rev-parse --short=8 HEAD)
 NAME="${POS_IMAGE_NAME:-fhc-pos}"
 PLATFORM="${POS_PLATFORM:-linux/arm64}"
-BUILD=$(mktemp -d)
-trap 'rm -rf "$BUILD"' EXIT
+SOURCE=$(mktemp -d)
+BUILT=$(mktemp -d)
+trap 'rm -rf "$SOURCE" "$BUILT"' EXIT
 
-git archive HEAD | tar -x -C "$BUILD"
+git archive HEAD | tar -x -C "$SOURCE"
+sed -i.bak "s/commit_sha1 = 'dev'/commit_sha1 = '$SHA'/" "$SOURCE/app/Config/OSPOS.php" && rm -f "$SOURCE/app/Config/OSPOS.php.bak"
 
-# Same steps as the project's own release build.
-docker run --rm -v "$BUILD:/app" -w /app composer:2 \
-    composer install --no-dev --optimize-autoloader --no-interaction --ignore-platform-reqs
-docker run --rm -v "$BUILD:/app" -w /app node:22 sh -c "npm ci --no-audit --no-fund && npm run build"
-sed -i.bak "s/commit_sha1 = 'dev'/commit_sha1 = '$SHA'/" "$BUILD/app/Config/OSPOS.php" && rm -f "$BUILD/app/Config/OSPOS.php.bak"
-rm -rf "$BUILD/node_modules"
+# Step 1: install PHP packages and build the front-end assets (the same
+# steps as the project's own release build), and copy the result out.
+docker build --quiet -f deploy/aws/builder.Dockerfile --target export --output "type=local,dest=$BUILT" "$SOURCE" >/dev/null
 
-docker build --platform "$PLATFORM" --target ospos -t "$NAME:$SHA" "$BUILD"
+# The asset build fails quietly when a tool is missing; make sure it ran.
+if [ ! -d "$BUILT/public/resources" ] || [ ! -f "$BUILT/vendor/autoload.php" ]; then
+    echo "build-image: the built source has no assets or no PHP packages" >&2
+    exit 1
+fi
+
+# Step 2: the project's own Dockerfile, on the prepared source.
+docker build --quiet --platform "$PLATFORM" --target ospos -t "$NAME:$SHA" "$BUILT" >/dev/null
 
 if [ "${1:-}" != "--push" ]; then
     echo "$NAME:$SHA"
